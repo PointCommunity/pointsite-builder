@@ -3,11 +3,14 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
       day: monday
       time: '06:37'
       timezone: America/Chicago
-    open-pull-requests-limit: 5
+    # One reviewed dependency PR at a time. Every dependency PR rewrites the
+    # hashes in .agents/ci-review.json, so concurrent PRs conflict with each
+    # other and with main.
+    open-pull-requests-limit: 1
     groups:
       security-dependencies:
         applies-to: security-updates
@@ -22,8 +25,8 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
       day: monday
       time: '06:47'
       timezone: America/Chicago
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 1
