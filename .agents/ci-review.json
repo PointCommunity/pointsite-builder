@@ -193,7 +193,7 @@
         ".claude/skills/pointsite-builder-review-issue/SKILL.md": "a50653a45b33817a3f8819ff171d1610a231745d8b335e181a16a53da60e7af8",
         ".claude/skills/pointsite-builder-work-issue/SKILL.md": "cc87c64d1013b8406fa3b6021017e8767351c2eae6a9cac6c2206de3a793dfd1",
         ".claude/skills/web-design-guidelines/SKILL.md": "ac686e20362b1832283483ab7fcf1abefa82cd1d75a5abcff14f22fb60e2c102",
-        ".github/workflows/quality.yml": "3232e931dae509ed65b7dc930e900d3968ad11c516b3dddcaea84b906891a70e",
+        ".github/workflows/quality.yml": "78304b5b1e35edb062bf3fd195f6d425d2e1e4329aa84320a7dea1670acba962",
         "AGENTS.md": "a75075ff7a37980ce829bc4bb39b6f3956119790135e398c46c54c84ce3dbec0",
         "CLAUDE.md": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",
         "GEMINI.md": "42fbbc9d55ee0d149c90e4bf93abe8b7278a5482b232be6f5bfc59cc0465e694",
@@ -207,8 +207,8 @@
         "blueprints/qa/shared-windows.json": "3d4d47f6128250a05575c82c4fb94b3cd2c269b1e518ac62a276c21786122b25",
         "blueprints/qa/single.json": "a4ef3fceb2b92d916d0a5b8aeabb6406c8702f66d28dc5be3cdab329d891b3cc",
         "blueprints/qa/split-native.json": "d2dc36c993ff01ff685c95e341e05d780fbb8bbf0e8eb08ee8bf5a7df932f96c",
-        "package-lock.json": "a8870d291a47b743946fa45c3727191a5eece8d0e2a369f99e31331f0dd586f6",
-        "package.json": "494ec4569e7847312288315f98f03cda368a7bc915bd019221d34bfcd2f16554",
+        "package-lock.json": "bb2188579d9c4b5d6a859b36806833f5d8d80881fed561367776842239d1b974",
+        "package.json": "725b33e3c53fa58143ba1e1da35a0732b9ec93efefbe28d6d0eb4a3fdfef58b8",
         "pipeliner.config.json": "7f2a914359cc2984296686bde19c9bb6594440c3a3b8d6198f7484b145cde483",
         "scripts/lib/adoption.mjs": "e3595ad6a019b95ee0c6c54c9bdb03f9fd88d2721473e9cfdb469f8f5c029527",
         "scripts/lib/ci.mjs": "31b8546a124bc3f9466f900e4aeb0d70c4017ac00b2d9a8634bcd450775c04ef",
@@ -226,7 +226,7 @@
         "scripts/pipeliner-contracts.test.mjs": "0b50eea587ab9f46797949b32c05229c4b959c3c2fd1bf8991bdd0af36397689",
         "scripts/validate-repository.mjs": "a926fecc96aeedf5b6ac0e9dd478468fed1744ad55fb0b8bf230de2854a17e89",
         "scripts/lib/questions.mjs": "7a89fad7989234e2e617a72268bba1e2facf2580a38d3503d553386e50482a50",
-        "scripts/patch-puck-history.mjs": "56b805e025633241f23ce5d1eee03a16acc134372165dd709b44cc5e0975661b"
+        "scripts/patch-puck-history.mjs": "283ce93436f52c29af310e63590b4091de088a3db79c1ba67f74c4e109e3948c"
       }
     },
     ".github/workflows/reusable-quality.yml": {
