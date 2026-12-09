@@ -21,6 +21,11 @@ updates:
         # Puck's source-hash-verified history patch needs a separate upgrade review.
         exclude-patterns: ['@puckeditor/core']
         update-types: [minor, patch]
+    ignore:
+      # eslint 10 adds react-hooks/purity, which flags existing render-time
+      # Date.now() calls. Hold the major until those call sites are migrated.
+      - dependency-name: 'eslint'
+        versions: ['>=10.0.0']
 
   - package-ecosystem: github-actions
     directory: /
