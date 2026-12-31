@@ -5,10 +5,13 @@ import {
   type Config,
   type Data,
   type PuckAction,
+  type PuckApi,
   type Viewports,
 } from '@puckeditor/core';
 import '@puckeditor/core/no-external.css';
 import {
+  createContext,
+  useContext,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -21,6 +24,7 @@ import {
   type PointerEvent,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from 'react';
 import { blockDefinitions, LayoutItem, LayoutSection, renderBlock } from '../../site-kit/registry';
 import { SiteElementSchema } from '../../site-kit/schema';
@@ -73,6 +77,8 @@ import {
   siblingComponents,
 } from './puck-grid-data';
 import { adjustHeroTextWidth, clampHeroTextWidth, heroTextWidthFromDrag } from './hero-text-resize';
+import { dataToSection, sectionToData } from './puck-document';
+import { normalizePuckDuplicate } from './puck-duplicate';
 
 type ElementProps = {
   block: SiteElement;
@@ -278,7 +284,18 @@ const elementTypes = Object.keys(blockDefinitions) as SiteElement['type'][];
 const editorViewports: Viewports = Object.values(siteViewports);
 const editorDnd = { behavior: 'auto' as const };
 const editorIframe = { enabled: true, waitForStyles: false, syncHostStyles: false };
+const PuckDispatchContext = createContext<RefObject<PuckApi['dispatch'] | null> | null>(null);
+
 function EditorViewport({ children }: { children: ReactNode }) {
+  const dispatchRef = useContext(PuckDispatchContext);
+  const dispatch = usePointPuck((state) => state.dispatch);
+  useLayoutEffect(() => {
+    if (!dispatchRef) return;
+    dispatchRef.current = dispatch;
+    return () => {
+      if (dispatchRef.current === dispatch) dispatchRef.current = null;
+    };
+  }, [dispatch, dispatchRef]);
   const height = usePointPuck((state) => state.appState.ui.viewports.current.height);
   return <div style={{ height }}>{children}</div>;
 }
@@ -777,74 +794,6 @@ function GridAlignmentField({
   );
 }
 
-function sectionToData(section: SectionBlock): ComponentData {
-  return {
-    type: 'Section',
-    props: {
-      id: section.id,
-      settings: {
-        name: section.name,
-        layout: section.layout,
-        position: section.position,
-        columns: section.columns,
-        gap: section.gap,
-        width: section.width,
-        surface: section.surface,
-        padding: section.padding,
-        minRows: section.minRows,
-        ...(section.gapPixels === undefined ? {} : { gapPixels: section.gapPixels }),
-        ...(section.paddingPixels === undefined ? {} : { paddingPixels: section.paddingPixels }),
-        ...(section.border === undefined ? {} : { border: section.border }),
-        ...(section.stackAt === undefined ? {} : { stackAt: section.stackAt }),
-        ...(section.backgroundMediaId ? { backgroundMediaId: section.backgroundMediaId } : {}),
-        backgroundPosition: section.backgroundPosition,
-        overlay: section.overlay,
-      },
-      content: section.items.map((placement) => ({
-        type: placement.element.type,
-        props: {
-          id: placement.id,
-          block: placement.element,
-          span:
-            section.layout === 'grid' ? Math.min(placement.span, section.columns) : placement.span,
-          align: placement.align,
-          grid: placement.grid,
-        },
-      })),
-    },
-  };
-}
-
-function dataToSection(item: ComponentData): SectionBlock {
-  const settings = item.props.settings as SectionSettings;
-  const content = (item.props.content ?? []) as ComponentData[];
-  return {
-    id: documentComponentId(item),
-    type: 'section',
-    ...settings,
-    items: content.map((child) => ({
-      id: documentComponentId(child),
-      span: Number(
-        settings.layout === 'flow'
-          ? (child.props.span ?? 1)
-          : ((child.props.grid as SectionBlock['items'][number]['grid'])?.desktop.columnSpan ??
-              child.props.span ??
-              12),
-      ),
-      align: (child.props.align ??
-        independentResponsiveValue('stretch')) as SectionBlock['items'][number]['align'],
-      grid: (child.props.grid ??
-        independentGridArea({
-          column: 1,
-          row: 1,
-          columnSpan: 12,
-          rowSpan: 4,
-        })) as SectionBlock['items'][number]['grid'],
-      element: SiteElementSchema.parse(child.props.block),
-    })),
-  };
-}
-
 function rootElementToSection(item: ComponentData): SectionBlock {
   return {
     id: crypto.randomUUID(),
@@ -889,6 +838,7 @@ function VisualEditorImpl({
   onPropertiesChange: (open: boolean) => void;
 }) {
   const { document, stageDocument, completeDocument } = useEditorDocument();
+  const dispatchRef = useRef<PuckApi['dispatch'] | null>(null);
   const displayDocument = useMemo(
     () => draftDisplayDocument(document, draftId),
     [document, draftId],
@@ -1199,76 +1149,100 @@ function VisualEditorImpl({
         onStructureChange={onStructureChange}
         toolbar={toolbar}
       >
-        <Puck
-          key={`${pageId}:${structureRevision}:${interactionRevision}`}
-          config={config}
-          data={data}
-          ui={{ rightSideBarVisible: propertiesOpen }}
-          dnd={editorDnd}
-          overrides={editorOverrides}
-          plugins={editorPlugins}
-          _experimentalFullScreenCanvas={touchWorkspace}
-          onAction={(action: PuckAction, nextState) => {
-            if (action.type === 'setUi' && nextState.ui.rightSideBarVisible !== propertiesOpen)
-              queueMicrotask(() => onPropertiesChange(nextState.ui.rightSideBarVisible));
-            if (['setUi', 'registerZone', 'unregisterZone'].includes(action.type)) return;
-            const rejectedInsert =
-              (action.type === 'insert' && getGridDropIntent()?.valid === false) ||
-              (action.type === 'replace' && action.data.props.gridDropRejected === true);
-            if (rejectedInsert) {
-              setGridDropIntent(null);
-              queueMicrotask(() => setInteractionRevision((value) => value + 1));
-              return;
-            }
-            const explicit = consumePuckActionIntent();
-            if (action.type === 'setData' || (action.type === 'set' && !explicit)) return;
-            let mutation: ReturnType<typeof mutationForContext> & { transient?: boolean };
-            if (explicit) {
-              mutation = explicit;
-            } else if (action.recordHistory === false) {
-              mutation = {
-                category: 'control-change',
-                context: 'page-content',
-                transient: true,
-              };
-            } else if (action.type === 'insert')
-              mutation = { category: 'add', context: 'page-content' };
-            else if (action.type === 'duplicate')
-              mutation = { category: 'duplicate', context: 'page-content' };
-            else if (action.type === 'remove')
-              mutation = { category: 'remove', context: 'page-content' };
-            else if (action.type === 'reorder')
-              mutation = { category: 'reorder', context: 'page-content' };
-            else if (action.type === 'move')
-              mutation = { category: 'move', context: 'page-content' };
-            else if (action.type === 'replace') {
-              const context = sectionTypes.includes(
-                action.data.type as (typeof sectionTypes)[number],
-              )
-                ? 'section-settings'
-                : 'element-settings';
-              mutation = mutationForContext(context, undefined);
-            } else {
-              mutation = mutationForContext('page-content');
-            }
+        <PuckDispatchContext.Provider value={dispatchRef}>
+          <Puck
+            key={`${pageId}:${structureRevision}:${interactionRevision}`}
+            config={config}
+            data={data}
+            ui={{ rightSideBarVisible: propertiesOpen }}
+            dnd={editorDnd}
+            overrides={editorOverrides}
+            plugins={editorPlugins}
+            _experimentalFullScreenCanvas={touchWorkspace}
+            onAction={(action: PuckAction, nextState, previousState) => {
+              if (action.type === 'setUi' && nextState.ui.rightSideBarVisible !== propertiesOpen)
+                queueMicrotask(() => onPropertiesChange(nextState.ui.rightSideBarVisible));
+              if (['setUi', 'registerZone', 'unregisterZone'].includes(action.type)) return;
+              const rejectedInsert =
+                (action.type === 'insert' && getGridDropIntent()?.valid === false) ||
+                (action.type === 'replace' && action.data.props.gridDropRejected === true);
+              if (rejectedInsert) {
+                setGridDropIntent(null);
+                queueMicrotask(() => setInteractionRevision((value) => value + 1));
+                return;
+              }
+              const explicit = consumePuckActionIntent();
+              if (action.type === 'setData' || (action.type === 'set' && !explicit)) return;
+              let mutation: ReturnType<typeof mutationForContext> & { transient?: boolean };
+              if (explicit) {
+                mutation = explicit;
+              } else if (action.recordHistory === false) {
+                mutation = {
+                  category: 'control-change',
+                  context: 'page-content',
+                  transient: true,
+                };
+              } else if (action.type === 'insert')
+                mutation = { category: 'add', context: 'page-content' };
+              else if (action.type === 'duplicate')
+                mutation = { category: 'duplicate', context: 'page-content' };
+              else if (action.type === 'remove')
+                mutation = { category: 'remove', context: 'page-content' };
+              else if (action.type === 'reorder')
+                mutation = { category: 'reorder', context: 'page-content' };
+              else if (action.type === 'move')
+                mutation = { category: 'move', context: 'page-content' };
+              else if (action.type === 'replace') {
+                const context = sectionTypes.includes(
+                  action.data.type as (typeof sectionTypes)[number],
+                )
+                  ? 'section-settings'
+                  : 'element-settings';
+                mutation = mutationForContext(context, undefined);
+              } else {
+                mutation = mutationForContext('page-content');
+              }
 
-            const sections = nextState.data.content.map((item) =>
-              sectionTypes.includes(item.type as (typeof sectionTypes)[number])
-                ? dataToSection(item)
-                : rootElementToSection(item),
-            );
-            const changed = structuredClone(document);
-            replaceLayoutSections(changed, pageId, sections);
-            queueMicrotask(() => {
-              if (mutation.transient) stageDocument(changed, mutation);
-              else completeDocument(changed, mutation);
-            });
-          }}
-          onPublish={undefined}
-          headerTitle={page.title}
-          viewports={editorViewports}
-          iframe={editorIframe}
-        />
+              const normalized =
+                action.type === 'duplicate'
+                  ? normalizePuckDuplicate(previousState.data, nextState.data, action)
+                  : null;
+              const sections = (normalized?.data ?? nextState.data).content.map((item) =>
+                sectionTypes.includes(item.type as (typeof sectionTypes)[number])
+                  ? dataToSection(item)
+                  : rootElementToSection(item),
+              );
+              const changed = structuredClone(document);
+              replaceLayoutSections(changed, pageId, sections);
+              queueMicrotask(() => {
+                if (normalized) {
+                  // A second recorded set in the same turn replaces Puck’s pending
+                  // duplicate history snapshot (its recorder is debounced). Undo/redo
+                  // therefore use the same valid IDs and structure that autosave sees.
+                  if (dispatchRef.current) {
+                    dispatchRef.current({
+                      type: 'set',
+                      state: {
+                        data: normalized.data,
+                        ui: { ...nextState.ui, itemSelector: normalized.selector },
+                      },
+                      recordHistory: true,
+                    });
+                  } else {
+                    // The preview may be unmounted; rebuild from the saved document.
+                    setInteractionRevision((value) => value + 1);
+                  }
+                }
+                if (mutation.transient) stageDocument(changed, mutation);
+                else completeDocument(changed, mutation);
+              });
+            }}
+            onPublish={undefined}
+            headerTitle={page.title}
+            viewports={editorViewports}
+            iframe={editorIframe}
+          />
+        </PuckDispatchContext.Provider>
       </EditorPanelsProvider>
     </div>
   );

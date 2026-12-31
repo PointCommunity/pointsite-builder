@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { SiteBlock } from '../../site-kit/types';
+import { duplicateSection } from '../../site-kit/duplicate-section';
 import {
   documentRegions,
   layoutSections,
@@ -75,14 +76,7 @@ export function StructurePanel({
         const target = layoutSections(next, pageId);
         const index = target?.findIndex((block) => block.id === id) ?? -1;
         if (!target || index < 0) return next;
-        const copy = structuredClone(target[index]);
-        copy.id = crypto.randomUUID();
-        copy.name = `${copy.name} copy`;
-        copy.items = copy.items.map((placement) => ({
-          ...placement,
-          id: crypto.randomUUID(),
-          element: { ...placement.element, id: crypto.randomUUID() },
-        }));
+        const copy = duplicateSection(target[index]);
         target.splice(index + 1, 0, copy);
         return next;
       },

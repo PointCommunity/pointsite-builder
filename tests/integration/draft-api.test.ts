@@ -11,6 +11,12 @@ import { createApp } from '../../src/server/index';
 import { InMemoryRepository } from '../../src/server/repositories/memory';
 import type { Actor } from '../../src/server/auth/roles';
 import { defaultSiteDocument } from '../../src/site-kit/default-site';
+import { dataToSection } from '../../src/client/editor/puck-document';
+import { normalizePuckDuplicate } from '../../src/client/editor/puck-duplicate';
+import { SiteDocumentSchema } from '../../src/site-kit/schema';
+import { buildCandidate } from '../../src/server/publish/candidate';
+import { publicationMediaPaths } from '../../src/site-kit/publication-media';
+import { duplicateWithPuck, eldership } from '../fixtures/puck-duplicate';
 
 const origin = 'https://builder.pointatx.org';
 const requestHeaders = {
@@ -53,6 +59,82 @@ async function checkout(
 }
 
 describe('draft API', () => {
+  it('rejects the exact legacy nested duplicate, then saves and packages its corrected sibling sections', async () => {
+    const actor: Actor = { email: 'github:12345', role: 'editor' };
+    const { app, repository } = appFor(actor);
+    const document = structuredClone(defaultSiteDocument);
+    const leadership = document.pages.find((page) => page.route === '/leadership')!;
+    const section = eldership();
+    leadership.blocks = [section];
+    const draft = await repository.createDraft({
+      name: 'Synthetic Eldership duplicate',
+      document,
+      actor: actor.email,
+      idempotencyKey: crypto.randomUUID(),
+      requestId: crypto.randomUUID(),
+    });
+    const lease = await checkout(app, draft.id);
+    const { next, previous, action } = duplicateWithPuck(section, true);
+    const invalid = structuredClone(draft.document);
+    invalid.pages.find((page) => page.id === leadership.id)!.blocks =
+      next.data.content.map(dataToSection);
+    const save = (doc: SiteDocument) =>
+      app.request(`${origin}/api/drafts/${draft.id}`, {
+        method: 'PUT',
+        headers: {
+          ...requestHeaders,
+          'idempotency-key': crypto.randomUUID(),
+          'if-match': `"${draft.revision.checksum}"`,
+          'x-draft-checkout': lease.token,
+          'x-draft-revision': draft.revision.id,
+        },
+        body: JSON.stringify({
+          document: doc,
+          action: { category: 'duplicate', context: 'page-content' },
+        }),
+      });
+    const rejected = await save(invalid);
+    expect(rejected.status).toBe(422);
+    const error = (await rejected.json()) as {
+      error: { fieldErrors: { path: string; message: string }[] };
+    };
+    expect(JSON.stringify(error)).toContain('Compatibility sections contain exactly one element');
+    const repaired = structuredClone(draft.document);
+    repaired.pages.find((page) => page.id === leadership.id)!.blocks = normalizePuckDuplicate(
+      previous.data,
+      next.data,
+      action,
+    )!.data.content.map(dataToSection);
+    expect(SiteDocumentSchema.safeParse(repaired).success).toBe(true);
+    const saved = await save(repaired);
+    expect(saved.status).toBe(200);
+    const record = await responseJson<typeof draft>(saved);
+    expect(record.revision.sequence).toBe(draft.revision.sequence + 1);
+    expect(record.document.pages.find((page) => page.id === leadership.id)!.blocks).toEqual(
+      repaired.pages.find((page) => page.id === leadership.id)!.blocks,
+    );
+    const media = {
+      readManyForDraft: (_draftId: string, paths: string[]) =>
+        Promise.resolve(
+          new Map(
+            paths.map((path) => [
+              path,
+              {
+                bytes: Uint8Array.from([1, 2, 3]),
+                contentType: 'image/png',
+                filename: 'synthetic.png',
+              },
+            ]),
+          ),
+        ),
+    };
+    const candidate = await buildCandidate(record, media as never);
+    const candidateDocument = SiteDocumentSchema.parse(JSON.parse(candidate.files[0].content));
+    expect(candidateDocument.pages.find((page) => page.id === leadership.id)!.blocks).toEqual(
+      repaired.pages.find((page) => page.id === leadership.id)!.blocks,
+    );
+    expect(publicationMediaPaths(candidateDocument)).toEqual(publicationMediaPaths(repaired));
+  });
   it('preserves exact rejected group edits and saves the corrected full draft through the real authenticated API', async () => {
     const actor: Actor = { email: 'github:12345', role: 'editor' };
     const { app, repository } = appFor(actor);
