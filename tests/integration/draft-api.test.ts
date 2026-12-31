@@ -1,6 +1,12 @@
 // @vitest-environment node
 
 import type { SiteDocument } from '../../src/site-kit/types';
+import { ActionAutosaveController } from '../../src/client/editor/action-autosave';
+import { api } from '../../src/client/api';
+import {
+  PendingJournalSchema,
+  type PendingJournalState,
+} from '../../src/client/editor/pending-journal';
 import { createApp } from '../../src/server/index';
 import { InMemoryRepository } from '../../src/server/repositories/memory';
 import type { Actor } from '../../src/server/auth/roles';
@@ -47,6 +53,89 @@ async function checkout(
 }
 
 describe('draft API', () => {
+  it('preserves exact rejected group edits and saves the corrected full draft through the real authenticated API', async () => {
+    const actor: Actor = { email: 'github:12345', role: 'editor' };
+    const { app, repository } = appFor(actor);
+    const document = structuredClone(defaultSiteDocument);
+    document.collections.groups = [
+      {
+        id: '30000000-0000-4000-8000-000000000001',
+        name: 'Synthetic neighborhood group',
+        description: 'Initial description',
+        status: 'active',
+      },
+    ];
+    const draft = await repository.createDraft({
+      name: 'Fictional autosave fixture',
+      document,
+      actor: actor.email,
+      idempotencyKey: crypto.randomUUID(),
+      requestId: crypto.randomUUID(),
+    });
+    const lease = await checkout(app, draft.id);
+    let stored: PendingJournalState | null = null;
+    const journal = {
+      scope: { actor: actor.email, draftId: draft.id, clientId: 'browser-client-0001' },
+      load: () => Promise.resolve(structuredClone(stored)),
+      write: (state: PendingJournalState | null) => {
+        if (state) expect(PendingJournalSchema.safeParse(state).success).toBe(true);
+        stored = structuredClone(state);
+        return Promise.resolve();
+      },
+    };
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) =>
+      app.request(origin + path, {
+        ...init,
+        headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' },
+      }),
+    );
+    const controller = new ActionAutosaveController({
+      initialDraft: draft,
+      journal,
+      isOnline: () => true,
+      persist: (request) =>
+        api.saveDraft(
+          draft.id,
+          request.expectedChecksum,
+          request.document,
+          request.action,
+          request.idempotencyKey,
+          lease.token,
+          request.expectedRevisionId,
+        ),
+    });
+    try {
+      controller.activate();
+      await vi.waitFor(() => expect(controller.snapshot.recovery).toBe('ready'));
+      const invalid = structuredClone(draft.document);
+      invalid.collections.groups[0].name = '';
+      controller.complete(invalid, { category: 'text-edit', context: 'site-settings' });
+      await vi.waitFor(() => expect(controller.snapshot.state).toBe('validation'));
+      expect(controller.snapshot.fieldErrors[0]?.path).toBe('collections.groups.0.name');
+      expect(controller.snapshot.recovery).toBe('protected');
+      expect(controller.snapshot.canLeave).toBe(false);
+      expect(JSON.parse(controller.recoveryJson()).document).toEqual(invalid);
+      const corrected = structuredClone(invalid);
+      corrected.collections.groups[0].name = 'Corrected neighborhood group';
+      corrected.collections.groups[0].description = 'Keep the full new description';
+      controller.complete(corrected, { category: 'text-edit', context: 'site-settings' });
+      await vi.waitFor(() => expect(controller.snapshot.canLeave).toBe(true));
+      expect(controller.snapshot.state).toBe('saved');
+      expect(controller.snapshot.draft.document.collections.groups).toEqual(
+        corrected.collections.groups,
+      );
+      expect(controller.snapshot.draft.revision.sequence).toBe(draft.revision.sequence + 1);
+      expect(stored).toBeNull();
+      const current = await app.request(origin + '/api/drafts/' + draft.id);
+      expect(current.status).toBe(200);
+      expect(((await current.json()) as typeof draft).document.collections.groups).toEqual(
+        corrected.collections.groups,
+      );
+    } finally {
+      controller.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
   it('previews an exact source for editors without allowing viewers or invalid targets', async () => {
     const repository = new InMemoryRepository();
     let role: Actor['role'] = 'editor';

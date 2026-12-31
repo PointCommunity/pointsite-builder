@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { DraftActionSchema } from '../../shared/draft-actions';
+import type { SiteDocument } from '../../site-kit/types';
 import { SiteDocumentSchema } from '../../site-kit/schema';
 
 export const PENDING_JOURNAL_DATABASE = 'pointsite-builder-pending-v1';
@@ -15,7 +16,18 @@ const ChecksumSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const PendingActionSchema = z
   .strictObject({
     idempotencyKey: z.string().min(16).max(100),
-    document: SiteDocumentSchema,
+    // Pending work may temporarily fail the server's publish/save schema. The
+    // bounded owner-scoped journal protects its exact JSON, not its validity.
+    // ActionAutosaveController validates every snapshot before rendering or
+    // replaying a restored journal; invalid copies are export-only, never sent.
+    document: z.custom<SiteDocument>((value) =>
+      Boolean(
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        Object.keys(value).every((key) => Object.hasOwn(SiteDocumentSchema.shape, key)),
+      ),
+    ),
     action: DraftActionSchema,
     expectedRevisionId: z.uuid().nullable(),
     expectedChecksum: ChecksumSchema.nullable(),

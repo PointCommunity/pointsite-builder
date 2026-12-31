@@ -204,3 +204,53 @@ test('pending journal enforces the shared 32 MiB budget without replacing existi
   });
   expect(result).toEqual({ overBudget: true, preserved: 250, secondEmpty: null, reusable: 250 });
 });
+
+test('invalid work-in-progress survives browser journal round-trip without being accepted as a publishable document', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const journalSource = '/src/client/editor/pending-journal.ts';
+    const fixtureSource = '/src/site-kit/default-site.ts';
+    const schemaSource = '/src/site-kit/schema.ts';
+    const { PendingJournal } = (await import(journalSource)) as typeof JournalModule;
+    const { defaultSiteDocument } = (await import(fixtureSource)) as typeof DefaultSiteModule;
+    const { SiteDocumentSchema } = (await import(
+      schemaSource
+    )) as typeof import('../../src/site-kit/schema');
+    const scope = {
+      actor: 'invalid-work-fixture',
+      draftId: '10000000-0000-4000-8000-000000000001',
+      clientId: 'journal-browser-0001',
+    };
+    const original = structuredClone(defaultSiteDocument);
+    original.site.email = 'incomplete';
+    const journal = new PendingJournal(scope);
+    await journal.load();
+    await journal.write({
+      version: 1,
+      scope,
+      baseRevisionId: '20000000-0000-4000-8000-000000000001',
+      baseChecksum: 'a'.repeat(64),
+      updatedAt: new Date().toISOString(),
+      staged: null,
+      actions: [
+        {
+          idempotencyKey: 'pending-action-0001',
+          document: original,
+          action: { category: 'text-edit', context: 'site-settings' },
+          expectedRevisionId: null,
+          expectedChecksum: null,
+          ready: true,
+        },
+      ],
+    });
+    const reopened = new PendingJournal(scope);
+    const restored = await reopened.load();
+    return {
+      copied: restored?.actions[0].document.site.email,
+      valid: SiteDocumentSchema.safeParse(restored?.actions[0].document).success,
+    };
+  });
+  expect(result).toEqual({ copied: 'incomplete', valid: false });
+});

@@ -111,12 +111,35 @@ export interface PublishJobResponse {
   };
 }
 
+export interface ClientFieldError {
+  path: string;
+  message: string;
+}
+
+export function safeFieldErrors(value: unknown): ClientFieldError[] {
+  return Array.isArray(value)
+    ? value.slice(0, 50).flatMap((entry: unknown) => {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          !('path' in entry) ||
+          !('message' in entry) ||
+          typeof entry.path !== 'string' ||
+          typeof entry.message !== 'string'
+        )
+          return [];
+        return [{ path: entry.path.slice(0, 300), message: entry.message.slice(0, 300) }];
+      })
+    : [];
+}
+
 export class ClientApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
     readonly requestId?: string,
+    readonly fieldErrors: ClientFieldError[] = [],
   ) {
     super(message);
     this.name = 'ClientApiError';
@@ -130,12 +153,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       code?: string;
       message?: string;
       requestId?: string;
+      fieldErrors?: unknown;
     };
     throw new ClientApiError(
       response.status,
       body.code ?? 'REQUEST_FAILED',
       body.message ?? 'Request failed',
       body.requestId,
+      safeFieldErrors(body.fieldErrors),
     );
   }
   if (response.status === 204) return undefined as T;

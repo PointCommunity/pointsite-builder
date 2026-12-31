@@ -5,7 +5,8 @@ import { EditorProvider } from '../../src/client/editor/EditorProvider';
 import { StagingPublish } from '../../src/client/publish/StagingPublish';
 import type { StagingWorkflowSnapshot } from '../../src/client/publish/workflow';
 import { defaultSiteDocument } from '../../src/site-kit/default-site';
-import type { DraftRecord, Role } from '../../src/server/repositories/contracts';
+import type { DraftRecord, DraftCheckout, Role } from '../../src/server/repositories/contracts';
+import { PendingJournal, type PendingJournalState } from '../../src/client/editor/pending-journal';
 
 const document = structuredClone(defaultSiteDocument);
 const draft: DraftRecord = {
@@ -156,6 +157,66 @@ const queuedCloud: StagingWorkflowSnapshot = {
 };
 
 describe('guided Staging publishing', () => {
+  it('does not start publication while browser recovery is still checking or contains invalid pending edits', async () => {
+    vi.stubGlobal('indexedDB', {});
+    let recover!: (state: PendingJournalState) => void;
+    vi.spyOn(PendingJournal.prototype, 'load').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          recover = resolve;
+        }),
+    );
+    vi.spyOn(api, 'getStagingWorkflow').mockResolvedValue(ready);
+    const publish = vi.spyOn(api, 'publishStaging');
+    const checkout: DraftCheckout = {
+      draftId: draft.id,
+      actor: draft.createdBy,
+      clientId: 'fixture-browser-0001',
+      token: 'fixture-token',
+      acquiredAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+      event: 'acquired',
+      viewState: null,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    try {
+      render(
+        <EditorProvider initialDraft={draft} checkout={checkout}>
+          <StagingPublish role="publisher" />
+        </EditorProvider>,
+      );
+      expect(screen.queryByRole('button', { name: 'Publish to Staging' })).toBeNull();
+      expect(screen.getByRole('status')).toHaveTextContent('Checking this browser');
+      const invalid = structuredClone(draft.document);
+      invalid.site.email = 'incomplete';
+      await act(async () =>
+        recover({
+          version: 1,
+          scope: { actor: draft.createdBy, draftId: draft.id, clientId: checkout.clientId },
+          baseRevisionId: draft.latestRevisionId,
+          baseChecksum: draft.revision.checksum,
+          updatedAt: new Date().toISOString(),
+          staged: null,
+          actions: [
+            {
+              idempotencyKey: 'fixture-pending-0001',
+              document: invalid,
+              action: { category: 'text-edit', context: 'site-settings' },
+              expectedRevisionId: null,
+              expectedChecksum: null,
+              ready: true,
+            },
+          ],
+        }),
+      );
+      const button = await screen.findByRole('button', { name: 'Publish to Staging' });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('keeps earlier completed progress out of a new publication', async () => {
     vi.spyOn(api, 'getStagingWorkflow').mockResolvedValue({
       ...ready,

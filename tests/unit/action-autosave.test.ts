@@ -7,6 +7,7 @@ import { defaultSiteDocument } from '../../src/site-kit/default-site';
 import type { DraftRecord } from '../../src/server/repositories/contracts';
 import {
   PendingJournalError,
+  PendingJournalSchema,
   type PendingJournalState,
 } from '../../src/client/editor/pending-journal';
 
@@ -580,6 +581,147 @@ describe('ActionAutosaveController', () => {
     await vi.runAllTimersAsync();
 
     expect(persist).toHaveBeenCalledOnce();
+  });
+
+  it('protects a rejected temporarily incomplete document and reports the exact validation field', async () => {
+    const draft = initialDraft();
+    draft.revision.checksum = 'a'.repeat(64);
+    let stored: PendingJournalState | null = null;
+    const journal = {
+      scope: { actor: draft.createdBy, draftId: draft.id, clientId: 'journal-browser-01' },
+      load: () => Promise.resolve(structuredClone(stored)),
+      write: (state: PendingJournalState | null) => {
+        if (state) expect(PendingJournalSchema.safeParse(state).success).toBe(true);
+        stored = structuredClone(state);
+        return Promise.resolve();
+      },
+    };
+    const persist = vi
+      .fn<(request: AutosavePersistRequest) => Promise<DraftRecord>>()
+      .mockRejectedValueOnce({
+        status: 422,
+        code: 'VALIDATION_FAILED',
+        fieldErrors: [{ path: 'site.email', message: 'Invalid email address' }],
+      })
+      .mockImplementation((request) => Promise.resolve(savedDraft(draft, 2, request.document)));
+    const controller = new ActionAutosaveController({
+      initialDraft: draft,
+      journal,
+      persist,
+      isOnline: () => true,
+    });
+    controller.activate();
+    await vi.waitFor(() => expect(controller.snapshot.recovery).toBe('ready'));
+    controller.mutate(
+      (document) => ({ ...document, site: { ...document.site, email: 'incomplete' } }),
+      { category: 'text-edit', context: 'site-settings' },
+    );
+    await vi.waitFor(() => expect(controller.snapshot.state).toBe('validation'));
+    expect(controller.snapshot.recovery).toBe('protected');
+    expect(controller.snapshot.fieldErrors).toEqual([
+      { path: 'site.email', message: 'Invalid email address' },
+    ]);
+    const savedCopy = structuredClone(stored!) as PendingJournalState;
+    expect(savedCopy.actions[0].document.site.email).toBe('incomplete');
+    expect(controller.snapshot.canLeave).toBe(false);
+    controller.dispose();
+    const restoredPersist = vi.fn();
+    const restored = new ActionAutosaveController({
+      initialDraft: draft,
+      journal,
+      persist: restoredPersist,
+      isOnline: () => true,
+    });
+    restored.activate();
+    await vi.waitFor(() => expect(restored.snapshot.recovery).toBe('blocked'));
+    expect(restored.snapshot.document).toEqual(draft.document);
+    expect(restored.snapshot.pendingCount).toBe(1);
+    expect(restored.snapshot.canLeave).toBe(false);
+    expect(restoredPersist).not.toHaveBeenCalled();
+    const copied = JSON.parse(restored.recoveryJson());
+    expect(copied.document.site.email).toBe('incomplete');
+    expect(copied.pendingJournal).toEqual(savedCopy);
+    restored.retry();
+    await vi.waitFor(() => expect(restored.snapshot.recovery).toBe('blocked'));
+    expect(restoredPersist).not.toHaveBeenCalled();
+    expect(stored).toEqual(savedCopy);
+    restored.dispose();
+  });
+
+  it('saves the latest valid correction after a rejected in-flight group edit without replaying obsolete snapshots', async () => {
+    const draft = initialDraft();
+    const original = structuredClone(draft.document);
+    const group = {
+      id: '30000000-0000-4000-8000-000000000001',
+      name: 'Synthetic neighborhood group',
+      description: 'Original description',
+      status: 'active' as const,
+    };
+    original.collections.groups = [group];
+    draft.document = original;
+    draft.revision.document = original;
+    const rejection = deferred<DraftRecord>();
+    const persist = vi
+      .fn<(request: AutosavePersistRequest) => Promise<DraftRecord>>()
+      .mockImplementationOnce(() => rejection.promise)
+      .mockImplementation((request) => Promise.resolve(savedDraft(draft, 2, request.document)));
+    const controller = new ActionAutosaveController({
+      initialDraft: draft,
+      persist,
+      isOnline: () => true,
+    });
+    const action = { category: 'text-edit' as const, context: 'site-settings' as const };
+    const invalid = structuredClone(original);
+    invalid.collections.groups[0].name = '';
+    controller.complete(invalid, action);
+    const latest = structuredClone(invalid);
+    latest.collections.groups[0].name = 'Correct name';
+    latest.collections.groups[0].description = 'Retain every later edit';
+    controller.complete(latest, action);
+    expect(persist).toHaveBeenCalledOnce();
+    rejection.reject({
+      status: 422,
+      code: 'VALIDATION_FAILED',
+      fieldErrors: [{ path: 'collections.groups.0.name', message: 'Required' }],
+    });
+    await vi.waitFor(() => expect(controller.snapshot.state).toBe('saved'));
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(persist.mock.calls[1][0].document).toEqual(latest);
+    expect(controller.snapshot.draft.document).toEqual(latest);
+    expect(controller.snapshot.pendingCount).toBe(0);
+    expect(controller.snapshot.canLeave).toBe(true);
+    controller.dispose();
+  });
+
+  it('retains all later edits when a user fixes a validation error after the response', async () => {
+    const draft = initialDraft(),
+      first = deferred<DraftRecord>();
+    const persist = vi
+      .fn<(request: AutosavePersistRequest) => Promise<DraftRecord>>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementation((request) => Promise.resolve(savedDraft(draft, 2, request.document)));
+    const controller = new ActionAutosaveController({
+      initialDraft: draft,
+      persist,
+      isOnline: () => true,
+    });
+    const action = { category: 'text-edit' as const, context: 'site-settings' as const };
+    const invalid = structuredClone(draft.document);
+    invalid.site.email = 'incomplete';
+    controller.complete(invalid, action);
+    const later = structuredClone(invalid);
+    later.site.shortName = 'Later retained name';
+    controller.complete(later, action);
+    first.reject({ status: 422, code: 'VALIDATION_FAILED' });
+    await vi.waitFor(() => expect(controller.snapshot.state).toBe('validation'));
+    const corrected = structuredClone(later);
+    corrected.site.email = 'fixture@example.test';
+    controller.complete(corrected, action);
+    await vi.waitFor(() => expect(controller.snapshot.state).toBe('saved'));
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(controller.snapshot.draft.document).toEqual(corrected);
+    expect(controller.snapshot.pendingCount).toBe(0);
+    controller.dispose();
   });
 
   it('retains later local edits without retrying a conflicted checksum', async () => {

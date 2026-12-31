@@ -59,7 +59,8 @@ export function StagingPublish({ role }: { role: PublishingRole }) {
 }
 
 function StagingPublishingFlow({ role }: { role: PublishingRole }) {
-  const { draft, saveState } = useEditor();
+  const { draft, saveState, autosave } = useEditor();
+  const savedForPublication = saveState === 'saved' && autosave.canLeave;
   const readWorkflow = useCallback(() => api.getStagingWorkflow(draft.id), [draft.id]);
   const status = usePublicationStatus(draft.id, readWorkflow);
   const { snapshot, load: loadWorkflow } = status;
@@ -139,7 +140,7 @@ function StagingPublishingFlow({ role }: { role: PublishingRole }) {
   }, [busy, lifecycle.shouldPoll, refresh, status.paused]);
 
   const publish = async () => {
-    if (!snapshot || busy || status.stale || actionInFlight.current) return;
+    if (!snapshot || busy || status.stale || actionInFlight.current || !savedForPublication) return;
     actionInFlight.current = true;
     setBusy(true);
     setActionError(null);
@@ -448,7 +449,7 @@ function StagingPublishingFlow({ role }: { role: PublishingRole }) {
                   <button
                     className="button button--primary"
                     type="button"
-                    disabled={busy || status.stale || saveState !== 'saved'}
+                    disabled={busy || status.stale || !savedForPublication}
                     onClick={() => void publish()}
                   >
                     {busy ? 'Starting publication…' : 'Publish to Staging'}
@@ -587,7 +588,7 @@ function StagingPublishingFlow({ role }: { role: PublishingRole }) {
           key={draft.id}
           draftId={draft.id}
           stagingOrigin={snapshot?.reviewUrl}
-          stagingReady={accepted && !status.stale && saveState === 'saved'}
+          stagingReady={accepted && !status.stale && savedForPublication}
           approval={
             accepted && snapshot?.job?.id === snapshot?.approval?.publishJobId
               ? (snapshot?.approval ?? null)

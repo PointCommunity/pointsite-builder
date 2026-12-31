@@ -1,4 +1,7 @@
 import type { SiteDocument } from '../../site-kit/types';
+import { SiteDocumentSchema } from '../../site-kit/schema';
+import { MAX_DRAFT_DOCUMENT_BYTES } from '../../shared/draft-limits';
+import { safeFieldErrors, type ClientFieldError } from '../api';
 import type { DraftRecord } from '../../server/repositories/contracts';
 import type { DraftAction } from '../../shared/draft-actions';
 import {
@@ -41,6 +44,7 @@ export interface AutosaveSnapshot {
   message: string;
   alert: string | null;
   errorKind: AutosaveErrorKind;
+  fieldErrors: readonly ClientFieldError[];
   recovery:
     | 'disabled'
     | 'checking'
@@ -69,6 +73,18 @@ interface ControllerOptions {
   retryDelaysMs?: readonly number[];
   journal?: Pick<PendingJournal, 'load' | 'write' | 'scope'>;
   recoveryUnavailable?: boolean;
+}
+
+function documentValidationErrors(document: SiteDocument): ClientFieldError[] {
+  const result = SiteDocumentSchema.safeParse(document);
+  if (!result.success)
+    return result.error.issues.slice(0, 50).map((issue) => ({
+      path: issue.path.join('.'),
+      message: issue.message,
+    }));
+  if (new TextEncoder().encode(JSON.stringify(document)).byteLength > MAX_DRAFT_DOCUMENT_BYTES)
+    return [{ path: 'document', message: 'The draft exceeds the save-size limit.' }];
+  return [];
 }
 
 function messageFor(
@@ -129,6 +145,8 @@ export class ActionAutosaveController {
   #document: SiteDocument;
   #state: AutosaveState = 'saved';
   #errorKind: AutosaveErrorKind = null;
+  #fieldErrors: ClientFieldError[] = [];
+  #blockedRecovery: PendingJournalState | null = null;
   #textTimer: ReturnType<typeof setTimeout> | null = null;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #snapshot: AutosaveSnapshot;
@@ -225,6 +243,9 @@ export class ActionAutosaveController {
     this.#staged = null;
     if (this.#state === 'validation' && this.#queue[0] && !this.#inFlight) {
       const head = this.#queue[0];
+      // The rejected head never committed. The corrected complete document
+      // includes every queued change; older snapshots must not overwrite it.
+      this.#queue = [head];
       this.#document = structuredClone(document);
       head.document = structuredClone(document);
       head.action = { category: mutation.category, context: mutation.context };
@@ -236,7 +257,8 @@ export class ActionAutosaveController {
       head.coalesceKey = mutation.coalesceKey;
       this.#state = this.#isOnline() ? 'pending' : 'offline';
       this.#errorKind = null;
-      this.#scheduleJournal();
+      this.#fieldErrors = [];
+      this.#scheduleJournal(true);
       if (head.ready) void this.#pump();
       else this.#scheduleTextFlush();
       this.#emit();
@@ -298,6 +320,7 @@ export class ActionAutosaveController {
     this.#clearTimers();
     this.#state = 'error';
     this.#errorKind = 'authority';
+    this.#fieldErrors = [];
     this.#emit();
   };
 
@@ -340,6 +363,8 @@ export class ActionAutosaveController {
   replaceWithLatest(draft: DraftRecord): void {
     this.#clearTimers();
     this.#queue = [];
+    this.#blockedRecovery = null;
+    this.#fieldErrors = [];
     this.#staged = null;
     this.#inFlight = null;
     this.#draft = structuredClone(draft);
@@ -374,16 +399,20 @@ export class ActionAutosaveController {
   }
 
   recoveryJson(): string {
+    const blocked = this.#blockedRecovery;
+    const actions = blocked
+      ? [...blocked.actions, ...(blocked.staged ? [blocked.staged] : [])]
+      : [...this.#queue, ...(this.#staged ? [this.#staged] : [])];
     return JSON.stringify(
       {
         draftName: this.#draft.name,
-        document: this.#staged?.document ?? this.#document,
-        pendingActions: [...this.#queue, ...(this.#staged ? [this.#staged] : [])].map(
-          ({ action, idempotencyKey }) => ({
-            idempotencyKey,
-            ...action,
-          }),
-        ),
+        document: blocked ? actions.at(-1)?.document : (this.#staged?.document ?? this.#document),
+        pendingActions: actions.map(({ action, idempotencyKey }) => ({
+          idempotencyKey,
+          ...action,
+        })),
+        // When replay is unsafe, export every exact original snapshot as well.
+        ...(blocked ? { pendingJournal: blocked } : {}),
       },
       null,
       2,
@@ -495,6 +524,7 @@ export class ActionAutosaveController {
     this.#inFlight = head;
     this.#state = 'saving';
     this.#errorKind = null;
+    this.#fieldErrors = [];
     this.#emit();
     try {
       const saved = await this.#persist({
@@ -528,9 +558,17 @@ export class ActionAutosaveController {
       } else if (status === 413 || code === 'DOCUMENT_TOO_LARGE') {
         this.#state = 'validation';
         this.#errorKind = 'document-too-large';
+        this.#fieldErrors = [
+          { path: 'document', message: 'The draft exceeds the save-size limit.' },
+        ];
       } else if (status === 422 || code === 'VALIDATION_FAILED') {
         this.#state = 'validation';
         this.#errorKind = 'validation';
+        const provided =
+          typeof error === 'object' && error && 'fieldErrors' in error
+            ? safeFieldErrors(error.fieldErrors)
+            : [];
+        this.#fieldErrors = provided.length ? provided : documentValidationErrors(head.document);
       } else if (head.attempt < this.#retryDelaysMs.length) {
         const delay = this.#retryDelaysMs[head.attempt];
         head.attempt += 1;
@@ -543,8 +581,37 @@ export class ActionAutosaveController {
         this.#state = 'error';
         this.#errorKind = 'transient';
       }
+      // A later already-completed edit may have corrected the rejected head
+      // while its request was in flight. Only collapse an objectively invalid
+      // earlier snapshot after a definite document validation/size rejection.
+      // Do not rebase conflicts, ambiguous network results, or staged typing.
+      if (this.#state === 'validation' && this.#recoverValidatedTail(head)) return;
       this.#emit();
     }
+  }
+
+  #recoverValidatedTail(head: QueueEntry): boolean {
+    const tail = this.#queue.at(-1);
+    if (
+      !tail ||
+      tail === head ||
+      !tail.ready ||
+      this.#staged ||
+      documentValidationErrors(head.document).length === 0 ||
+      documentValidationErrors(tail.document).length !== 0
+    )
+      return false;
+    this.#queue = [tail];
+    tail.expectedChecksum = '';
+    tail.expectedRevisionId = '';
+    tail.attempt = 0;
+    this.#state = this.#isOnline() ? 'pending' : 'offline';
+    this.#errorKind = null;
+    this.#fieldErrors = [];
+    this.#scheduleJournal(true);
+    this.#emit();
+    void this.#pump();
+    return true;
   }
 
   #clearTimers(): void {
@@ -555,7 +622,9 @@ export class ActionAutosaveController {
   }
 
   #makeSnapshot(): AutosaveSnapshot {
-    const pendingCount = this.#queue.length + Number(Boolean(this.#staged));
+    const pendingCount = this.#blockedRecovery
+      ? this.#blockedRecovery.actions.length + Number(Boolean(this.#blockedRecovery.staged))
+      : this.#queue.length + Number(Boolean(this.#staged));
     const status = messageFor(this.#state, pendingCount, this.#errorKind);
     return {
       draft: this.#draft,
@@ -573,12 +642,15 @@ export class ActionAutosaveController {
       message: status.message,
       alert: status.alert,
       errorKind: this.#errorKind,
+      fieldErrors: this.#fieldErrors,
       recovery: this.#discarding ? 'clearing' : this.#recovery,
       recoveryMessage:
         this.#recovery === 'checking'
           ? 'Checking this browser for pending changes…'
           : this.#recovery === 'blocked'
-            ? 'Pending recovery needs attention. Reopen this draft to retry, or explicitly discard its recovery copy.'
+            ? this.#blockedRecovery
+              ? 'A pending draft copy contains invalid fields. Copy the protected draft before leaving; it was not rendered or sent.'
+              : 'Pending recovery needs attention. Reopen this draft to retry, or explicitly discard its recovery copy.'
             : this.#recovery === 'unavailable'
               ? pendingCount
                 ? 'Refresh recovery is unavailable. Keep this tab open until all changes are saved remotely.'
@@ -606,6 +678,22 @@ export class ActionAutosaveController {
       this.#recovery = 'ready';
       if (stored) {
         const actions = [...stored.actions, ...(stored.staged ? [stored.staged] : [])];
+        const invalid = actions
+          .map((entry) => documentValidationErrors(entry.document))
+          .find((errors) => errors.length);
+        if (invalid) {
+          // Never render or replay an unvalidated restored browser document.
+          // Keep the exact raw copy accessible to explicit recovery export.
+          this.#blockedRecovery = stored;
+          this.#journalInitialized = false;
+          this.#recovery = 'blocked';
+          this.#state = 'validation';
+          this.#errorKind = 'validation';
+          this.#fieldErrors = invalid;
+          this.#emit();
+          return;
+        }
+        this.#blockedRecovery = null;
         this.#queue = actions.map((entry, index) => ({
           ...entry,
           ready: true,

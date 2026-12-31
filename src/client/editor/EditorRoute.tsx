@@ -61,6 +61,26 @@ function isAuthorityUnavailable(error: unknown): boolean {
   return error instanceof ClientApiError && [401, 403, 404, 409, 410].includes(error.status);
 }
 
+function saveFieldLocation(path: string): string {
+  const title = (value: string) =>
+    value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (first) => first.toUpperCase());
+  const segments = path.split('.');
+  if (segments[0] === 'collections' && segments[1] === 'groups' && /^\d+$/.test(segments[2] ?? ''))
+    return [
+      'Neighborhood Groups',
+      'Group ' + (Number(segments[2]) + 1),
+      ...segments.slice(3).map(title),
+    ].join(' · ');
+  if (segments[0] === 'pages' && /^\d+$/.test(segments[1] ?? ''))
+    return [
+      'Page ' + (Number(segments[1]) + 1),
+      ...segments
+        .slice(2)
+        .map((value) => (/^\d+$/.test(value) ? String(Number(value) + 1) : title(value))),
+    ].join(' · ');
+  return segments.filter(Boolean).map(title).join(' · ') || 'Draft';
+}
+
 function Workspace({
   role,
   canPublish,
@@ -304,7 +324,9 @@ function Workspace({
     try {
       await copyRecoveryData();
       setRecoveryCopied(true);
-      setRecoveryStatus('Pending draft copied. You can now load the latest version or leave.');
+      setRecoveryStatus(
+        'Pending draft copied. Keep this tab open until saved, or keep the copy before leaving.',
+      );
     } catch {
       setRecoveryStatus(
         'The pending draft could not be copied. Keep this page open and try again.',
@@ -506,6 +528,15 @@ function Workspace({
         autosave.recovery === 'unavailable' ? (
           <section className="autosave-recovery" role="alert" aria-label="Autosave recovery">
             <p>{recoveryStatus || autosave.alert || autosave.recoveryMessage}</p>
+            {autosave.fieldErrors.length > 0 ? (
+              <ul aria-label="Save validation details">
+                {autosave.fieldErrors.map(({ path, message }, index) => (
+                  <li key={index}>
+                    <strong title={path}>{saveFieldLocation(path)}:</strong> {message}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             {autosave.recovery === 'blocked' || autosave.recovery === 'unavailable' ? (
               <button className="button" type="button" onClick={retryAutosave}>
                 Retry recovery
@@ -533,7 +564,8 @@ function Workspace({
                 type="button"
                 disabled={
                   autosave.recovery === 'clearing' ||
-                  (!recoveryCopied && autosave.recovery !== 'blocked')
+                  (!recoveryCopied &&
+                    (autosave.recovery !== 'blocked' || autosave.pendingCount > 0))
                 }
                 onClick={() => void discardPending(true)}
               >
